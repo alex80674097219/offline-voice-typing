@@ -218,6 +218,120 @@ def beep(kind):
         pass
 
 
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", ctypes.c_long * 4),
+        ("rcWork", ctypes.c_long * 4),
+        ("dwFlags", ctypes.c_uint32),
+    ]
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("hwndActive", ctypes.c_void_p),
+        ("hwndFocus", ctypes.c_void_p),
+        ("hwndCapture", ctypes.c_void_p),
+        ("hwndMenuOwner", ctypes.c_void_p),
+        ("hwndMoveSize", ctypes.c_void_p),
+        ("hwndCaret", ctypes.c_void_p),
+        ("rcCaret", ctypes.c_long * 4),
+    ]
+
+
+def _win32_user32():
+    """Return user32 with explicit 64-bit-safe argtypes/restypes (once)."""
+    from ctypes import wintypes
+    u32 = getattr(_win32_user32, "_u32", None)
+    if u32 is not None:
+        return u32
+    u32 = ctypes.windll.user32
+    u32.GetParent.argtypes = [wintypes.HWND]
+    u32.GetParent.restype = wintypes.HWND
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    u32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+    u32.GetGUIThreadInfo.restype = wintypes.BOOL
+    u32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    u32.ClientToScreen.restype = wintypes.BOOL
+    u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    u32.GetCursorPos.restype = wintypes.BOOL
+    u32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+    u32.MonitorFromWindow.restype = wintypes.HMONITOR
+    u32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    u32.MonitorFromPoint.restype = wintypes.HMONITOR
+    u32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+    u32.GetMonitorInfoW.restype = wintypes.BOOL
+    u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    u32.GetWindowRect.restype = wintypes.BOOL
+    u32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_uint,
+    ]
+    u32.SetWindowPos.restype = wintypes.BOOL
+    _win32_user32._u32 = u32
+    return u32
+
+
+def _enable_dpi_awareness():
+    """Per-Monitor DPI v2 so Win32 monitor/window rects share physical pixels."""
+    try:
+        u32 = ctypes.windll.user32
+        u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        u32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+        if u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def _target_monitor_work_area(exclude_hwnd=0):
+    """Return (left, top, right, bottom) work area of the active window's
+    monitor (preferring a valid text caret if present, falling back to cursor)."""
+    from ctypes import wintypes
+
+    u32 = _win32_user32()
+    MONITOR_DEFAULTTONEAREST = 2
+    hmon = None
+    fg = u32.GetForegroundWindow()
+    if fg and fg != exclude_hwnd:
+        pid = wintypes.DWORD()
+        tid = u32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+        if tid:
+            gui = _GUITHREADINFO()
+            gui.cbSize = ctypes.sizeof(_GUITHREADINFO)
+            if u32.GetGUIThreadInfo(tid, ctypes.byref(gui)) and gui.hwndCaret:
+                cl, ct, cr, cb = gui.rcCaret
+                if cr > cl or cb > ct:
+                    pt = wintypes.POINT((cl + cr) // 2, (ct + cb) // 2)
+                    if u32.ClientToScreen(gui.hwndCaret, ctypes.byref(pt)):
+                        hmon = u32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            hmon = u32.MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+    if not hmon:
+        pt = wintypes.POINT()
+        if u32.GetCursorPos(ctypes.byref(pt)):
+            hmon = u32.MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+    if not hmon:
+        return None
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+    if not u32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+        return None
+    return tuple(mi.rcWork)
+
+
 class Badge:
     """Small always-on-top status window that never takes focus."""
 
@@ -231,6 +345,7 @@ class Badge:
     }
 
     def __init__(self):
+        _enable_dpi_awareness()
         self.root = tk.Tk()
         self.root.withdraw()
         self.win = tk.Toplevel(self.root)
@@ -246,13 +361,15 @@ class Badge:
         self._no_activate()
         self.win.withdraw()
 
+    def _hwnd(self):
+        hwnd = self.win.winfo_id()
+        parent = _win32_user32().GetParent(hwnd)
+        return parent if parent else hwnd
+
     def _no_activate(self):
         """WS_EX_NOACTIVATE - the badge must never steal keyboard focus."""
         try:
-            hwnd = self.win.winfo_id()
-            parent = ctypes.windll.user32.GetParent(hwnd)
-            if parent:
-                hwnd = parent
+            hwnd = self._hwnd()
             GWL_EXSTYLE = -20
             WS_EX_NOACTIVATE = 0x08000000
             WS_EX_TOOLWINDOW = 0x00000080
@@ -266,6 +383,31 @@ class Badge:
 
     def _place(self):
         self.win.update_idletasks()
+        try:
+            from ctypes import wintypes
+            hwnd = self._hwnd()
+            area = _target_monitor_work_area(exclude_hwnd=hwnd)
+            if area is not None:
+                left, top, right, bottom = area
+                u32 = _win32_user32()
+                wr = wintypes.RECT()
+                if u32.GetWindowRect(hwnd, ctypes.byref(wr)):
+                    w = wr.right - wr.left
+                    h = wr.bottom - wr.top
+                else:
+                    w = self.win.winfo_width()
+                    h = self.win.winfo_height()
+                x = max(left, right - w - 24)
+                y = max(top, bottom - h - 24)
+                HWND_TOPMOST = ctypes.c_void_p(-1)
+                SWP_NOSIZE = 0x0001
+                SWP_NOACTIVATE = 0x0010
+                SWP_SHOWWINDOW = 0x0040
+                u32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                return
+        except Exception as exc:
+            log("WARNING badge placement: %s" % exc)
         sw = self.win.winfo_screenwidth()
         sh = self.win.winfo_screenheight()
         w = self.win.winfo_width()
